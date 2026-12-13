@@ -1,0 +1,140 @@
+name: Build Hope 10.7.2 universal APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - name: Checkout (reads build/source-urls.txt)
+        uses: actions/checkout@v4
+
+      - name: Read source URLs and checksum
+        id: urls
+        run: |
+          echo "primary=$(sed -n '1p' build/source-urls.txt | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+          echo "mirror=$(sed -n '2p' build/source-urls.txt | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+          echo "sha=$(sed -n '3p' build/source-urls.txt | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify source tarball
+        env:
+          EXPECTED_SHA256: ${{ steps.urls.outputs.sha }}
+          PAGE_PRIMARY: ${{ steps.urls.outputs.primary }}
+          PAGE_MIRROR: ${{ steps.urls.outputs.mirror }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/hope"
+          cd "$RUNNER_TEMP/hope"
+          UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+          got=""
+          # tmpfiles.org rotates a single-use /dl/<token> link on every page
+          # view, so each attempt reads the page, extracts the FRESH link,
+          # downloads, and verifies sha256 before accepting it.
+          for page in "$PAGE_PRIMARY" "$PAGE_MIRROR"; do
+            [ -z "$page" ] && continue
+            for i in 1 2 3 4 5; do
+              echo "attempt $i via $page"
+              dl=$(curl -fsSL -A "$UA" --connect-timeout 30 --max-time 120 "$page" \
+                | grep -oE 'https://tmpfiles.org/dl/[a-zA-Z0-9._/-]+' | head -1 || true)
+              if [ -z "$dl" ]; then echo "no fresh link on page"; sleep 20; continue; fi
+              echo "fresh link: $dl"
+              curl -fsSL -A "$UA" --connect-timeout 30 --max-time 1200 -o src.tar.gz "$dl" || { echo "download error"; sleep 20; continue; }
+              actual=$(sha256sum src.tar.gz | awk '{print $1}')
+              echo "sha256: $actual"
+              if [ "$actual" = "$EXPECTED_SHA256" ]; then got="$dl"; break; fi
+              echo "sha mismatch - rotating link and retrying"
+              sleep 20
+            done
+            [ -n "$got" ] && break
+          done
+          [ -n "$got" ] || { echo "ALL SOURCE DOWNLOAD ATTEMPTS FAILED"; exit 1; }
+          tar xzf src.tar.gz
+          echo "source tree:"; ls hope105 | head -30
+
+      - name: Install JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install pnpm and node_modules
+        working-directory: ${{ runner.temp }}/hope/hope105
+        run: |
+          set -e
+          corepack enable
+          corepack prepare pnpm@9.12.0 --activate
+          pnpm install --frozen-lockfile
+
+      - name: Build universal release APK (armeabi-v7a + arm64-v8a + x86_64)
+        working-directory: ${{ runner.temp }}/hope/hope105/android
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon \
+            -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC" \
+            -Dorg.gradle.workers.max=4 \
+            -PreactNativeArchitectures=armeabi-v7a,arm64-v8a,x86_64 \
+            2>&1 | tee build.log
+
+      - name: Collect artifacts
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/out"
+          APK="$RUNNER_TEMP/hope/hope105/android/app/build/outputs/apk/release/app-release.apk"
+          cp "$APK" "$RUNNER_TEMP/out/Hope-10.7.2-universal.apk"
+          cp "$RUNNER_TEMP/hope/src.tar.gz" "$RUNNER_TEMP/out/hope105-source-10.7.2.tar.gz"
+          cp "$RUNNER_TEMP/hope/hope105/android/build.log" "$RUNNER_TEMP/out/gradle-build.log" || true
+          echo "=== APK contents (ABIs) ==="
+          unzip -l "$APK" | grep -oE "lib/(arm64-v8a|armeabi-v7a|x86_64)/" | sort -u || true
+          AAPT=$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$AAPT" ] && "$AAPT" dump badging "$APK" | grep -E "package:|native-code|sdkVersion|targetSdk" || true
+          echo "=== sha256 ==="
+          sha256sum "$RUNNER_TEMP/out"/*
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hope-10.7.2-universal
+          path: |
+            ${{ runner.temp }}/out/Hope-10.7.2-universal.apk
+            ${{ runner.temp }}/out/hope105-source-10.7.2.tar.gz
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v10.7.2
+          name: Hope 10.7.2 — universal crash-fix build
+          body: |
+            Universal APK for every Android phone and x86_64 emulator.
+
+            **What changed vs 10.7.1 (the build that crashed on launch)**
+            - Complete ABI coverage: armeabi-v7a + arm64-v8a + x86_64, each with its full set of engine libraries (16KB page-aligned everywhere)
+            - The local AI engine (`libhope_llm.so`) now ships for armeabi-v7a (baseline NEON) and x86_64 (13 CPU variants) instead of arm64 only
+            - A missing engine is now a graceful state, not a crash
+            - Any native crash writes a report the next launch shows as a copyable dialog
+            - JS render errors render through a root ErrorBoundary instead of quitting
+
+            Install: download the APK, allow installing from this source, install as an update over 10.7/10.7.1 (same signature).
+          files: |
+            ${{ runner.temp }}/out/Hope-10.7.2-universal.apk
+            ${{ runner.temp }}/out/hope105-source-10.7.2.tar.gz
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
